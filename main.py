@@ -1,8 +1,10 @@
 import asyncio
 import logging
 import sys
+from urllib.parse import urlsplit
 from aiogram import Bot, Dispatcher
-from config import BOT_TOKEN
+from aiogram.client.session.aiohttp import AiohttpSession
+from config import BOT_TOKEN, TG_PROXY
 from db import init_db
 from bot.handlers import router
 from bot.middlewares import ThrottlingMiddleware
@@ -23,7 +25,14 @@ async def main():
     # Инициализация базы данных
     await init_db()
 
-    bot = Bot(token=BOT_TOKEN)
+    session = None
+    if TG_PROXY:
+        parsed_proxy = urlsplit(TG_PROXY)
+        proxy_label = f"{parsed_proxy.scheme}://{parsed_proxy.hostname}:{parsed_proxy.port}" if parsed_proxy.hostname else parsed_proxy.scheme
+        logging.info(f"Telegram API настроен через прокси ({proxy_label})")
+        session = AiohttpSession(proxy=TG_PROXY)
+
+    bot = Bot(token=BOT_TOKEN, session=session)
     dp = Dispatcher()
 
     # Подключение Middleware защиты от спама и атак (Throttling)

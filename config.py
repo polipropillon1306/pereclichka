@@ -5,6 +5,7 @@ BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 load_dotenv(os.path.join(BASE_DIR, ".env"))
 
 BOT_TOKEN = os.getenv("BOT_TOKEN", "")
+TG_PROXY = os.getenv("TG_PROXY", "").strip()
 GOOGLE_SHEET_URL = os.getenv("GOOGLE_SHEET_URL", "")
 
 _raw_account_file = os.getenv("GOOGLE_SERVICE_ACCOUNT_FILE", "service_account.json")

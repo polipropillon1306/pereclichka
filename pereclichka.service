@@ -12,6 +12,7 @@ ExecStart=/opt/pereclichka/venv/bin/python main.py
 Restart=always
 RestartSec=10
 EnvironmentFile=/opt/pereclichka/.env
+EnvironmentFile=-/var/lib/moyneboskreb/tg-proxy.env
 
 [Install]
 WantedBy=multi-user.target
