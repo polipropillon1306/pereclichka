@@ -1,15 +1,18 @@
 import html
 import logging
+import os
+import tempfile
 from aiogram import Bot
 from aiogram.types import FSInputFile
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
 from apscheduler.triggers.cron import CronTrigger
 from bot.keyboards import get_rollcall_keyboard
 from bot.utils import get_target_date_str, get_today_date_str, format_poll_text
-from config import TIMEZONE, ALLOWED_CHAT_IDS, ADMIN_IDS, DB_PATH
+from config import TIMEZONE, ALLOWED_CHAT_IDS, ADMIN_IDS, POLL_TIME, CHECK_TIME
 from db import (
     get_all_chats, get_votes_for_date,
-    save_poll_message_id, get_poll_message_id
+    save_poll_message_id, get_poll_message_id,
+    create_db_backup
 )
 
 logger = logging.getLogger(__name__)
@@ -74,38 +77,67 @@ async def check_morning_attendance(bot: Bot):
         except Exception as e:
             logger.error(f"Ошибка проверки прихода в чате {chat_id}: {e}")
 
+def _parse_hhmm(value: str, default_h: int, default_m: int) -> tuple[int, int]:
+    """Разбирает строку времени HH:MM с безопасным откатом к значениям по умолчанию."""
+    try:
+        parts = value.strip().split(":")
+        if len(parts) != 2:
+            raise ValueError("Invalid HH:MM format")
+        hour, minute = int(parts[0]), int(parts[1])
+        if 0 <= hour <= 23 and 0 <= minute <= 59:
+            return hour, minute
+    except Exception:
+        logger.warning(f"Некорректный формат времени '{value}', использую {default_h:02d}:{default_m:02d}")
+    return default_h, default_m
+
+
 async def send_weekly_backup(bot: Bot):
     """Еженедельная отправка резервной копии базы данных администраторам в воскресенье в 23:00 МСК"""
     if not ADMIN_IDS:
         return
 
-    for admin_id in ADMIN_IDS:
-        try:
-            db_file = FSInputFile(DB_PATH, filename="bot_data_weekly_backup.db")
-            await bot.send_document(
-                chat_id=admin_id,
-                document=db_file,
-                caption="💾 <b>Еженедельный автоматический бэкап базы данных переклички</b>",
-                parse_mode="HTML"
-            )
-            logger.info(f"Еженедельный бэкап базы отправлен администратору {admin_id}")
-        except Exception as e:
-            logger.warning(f"Не удалось отправить еженедельный бэкап админу {admin_id}: {e}")
+    tmp_file = tempfile.NamedTemporaryFile(suffix=".db", delete=False)
+    tmp_path = tmp_file.name
+    tmp_file.close()
+
+    try:
+        await create_db_backup(tmp_path)
+        for admin_id in ADMIN_IDS:
+            try:
+                db_file = FSInputFile(tmp_path, filename="bot_data_weekly_backup.db")
+                await bot.send_document(
+                    chat_id=admin_id,
+                    document=db_file,
+                    caption="💾 <b>Еженедельный автоматический бэкап базы данных переклички</b>",
+                    parse_mode="HTML"
+                )
+                logger.info(f"Еженедельный бэкап базы отправлен администратору {admin_id}")
+            except Exception as e:
+                logger.warning(f"Не удалось отправить еженедельный бэкап админу {admin_id}: {e}")
+    except Exception as e:
+        logger.error(f"Ошибка создания еженедельного бэкапа: {e}")
+    finally:
+        if os.path.exists(tmp_path):
+            os.remove(tmp_path)
+
 
 def setup_scheduler(bot: Bot) -> AsyncIOScheduler:
     scheduler = AsyncIOScheduler(timezone=TIMEZONE)
 
-    # 1. Запуск переклички ежедневно в 20:00 по Москве
+    poll_hour, poll_minute = _parse_hhmm(POLL_TIME, 20, 0)
+    check_hour, check_minute = _parse_hhmm(CHECK_TIME, 11, 0)
+
+    # 1. Запуск переклички ежедневно по времени POLL_TIME (по Москве)
     scheduler.add_job(
         send_daily_poll,
-        trigger=CronTrigger(hour=20, minute=0, timezone=TIMEZONE),
+        trigger=CronTrigger(hour=poll_hour, minute=poll_minute, timezone=TIMEZONE),
         args=[bot]
     )
 
-    # 2. Проверка прихода ежедневно в 11:00 по Москве
+    # 2. Проверка прихода ежедневно по времени CHECK_TIME (по Москве)
     scheduler.add_job(
         check_morning_attendance,
-        trigger=CronTrigger(hour=11, minute=0, timezone=TIMEZONE),
+        trigger=CronTrigger(hour=check_hour, minute=check_minute, timezone=TIMEZONE),
         args=[bot]
     )
 

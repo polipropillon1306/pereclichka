@@ -1,10 +1,12 @@
 [Unit]
 Description=Telegram Rollcall Bot Service
-After=network.target
+After=network-online.target
+Wants=network-online.target
 
 [Service]
 Type=simple
-User=ubuntu
+User=pereclichka
+Group=pereclichka
 WorkingDirectory=/opt/pereclichka
 ExecStart=/opt/pereclichka/venv/bin/python main.py
 Restart=always

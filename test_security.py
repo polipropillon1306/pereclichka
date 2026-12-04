@@ -1,6 +1,8 @@
 import asyncio
 import os
+import sqlite3
 import sys
+import tempfile
 from datetime import datetime
 
 # Set test environment
@@ -12,10 +14,12 @@ os.environ["SHEETS_SYNC_DEBOUNCE_SECONDS"] = "0.5"
 from db import (
     init_db, save_vote, remove_vote, get_votes_for_date,
     get_user_vote_record, is_reason_already_requested, mark_reason_requested,
-    get_attendance_stats
+    get_attendance_stats, update_chat_sheet, get_chat_sheet, create_db_backup
 )
 from bot.handlers import is_date_in_past
 from bot.middlewares import ThrottlingMiddleware
+from bot.scheduler import _parse_hhmm
+import services.sheets_queue as sheets_queue
 from services.sheets_queue import queue_sheet_sync, flush_all_sheet_syncs
 
 from aiogram.types import CallbackQuery, User
@@ -125,14 +129,59 @@ async def test_throttling_middleware():
 
 async def test_sheets_queue():
     print("\n--- [5] Testing Sheets Debounce Queue ---")
-    # Queue multiple updates quickly
+    # Queue multiple updates quickly with empty URL
     chat_id = -10012345
     target_date = "19.08.2026"
-    
-    # We will test queue and graceful flush
     await queue_sheet_sync("", target_date, chat_id, None, delay=0.1)
     await flush_all_sheet_syncs()
-    print("✓ Sheets queue debounce and flush verified")
+
+    # Queue real task with mocked async_sync_rollcall_to_sheet and verify no deadlock on flush
+    synced_calls = []
+    orig_sync = sheets_queue.async_sync_rollcall_to_sheet
+
+    async def mock_sync(sheet_url, target_date, votes, bot=None, chat_id=None, known_users=None):
+        synced_calls.append((sheet_url, target_date, chat_id))
+
+    sheets_queue.async_sync_rollcall_to_sheet = mock_sync
+    try:
+        await queue_sheet_sync("https://example.com/sheet", target_date, chat_id, None, delay=0.1)
+        await asyncio.wait_for(flush_all_sheet_syncs(), timeout=3.0)
+        assert len(synced_calls) == 1, f"Expected 1 synced call, got {synced_calls}"
+    finally:
+        sheets_queue.async_sync_rollcall_to_sheet = orig_sync
+
+    print("✓ Sheets queue debounce and deadlock-free flush verified")
+
+async def test_chat_upsert_backup_and_scheduler():
+    print("\n--- [6] Testing Chat UPSERT, WAL Backup, and Scheduler Time Parsing ---")
+    fresh_chat_id = -100999888777
+    sheet_url = "https://docs.google.com/spreadsheets/d/test_id/edit"
+    await update_chat_sheet(fresh_chat_id, sheet_url)
+    stored_url = await get_chat_sheet(fresh_chat_id)
+    assert stored_url == sheet_url, f"Expected {sheet_url}, got {stored_url}"
+
+    tmp_file = tempfile.NamedTemporaryFile(suffix=".db", delete=False)
+    tmp_path = tmp_file.name
+    tmp_file.close()
+    try:
+        await create_db_backup(tmp_path)
+        con = sqlite3.connect(tmp_path)
+        try:
+            row = con.execute("SELECT sheet_url FROM chats WHERE chat_id = ?", (fresh_chat_id,)).fetchone()
+            assert row and row[0] == sheet_url, f"Backup missing chat row: {row}"
+            vote_cnt = con.execute("SELECT COUNT(*) FROM rollcalls").fetchone()[0]
+            assert vote_cnt >= 1, "Backup missing rollcalls rows"
+        finally:
+            con.close()
+    finally:
+        if os.path.exists(tmp_path):
+            os.remove(tmp_path)
+
+    assert _parse_hhmm("09:30", 20, 0) == (9, 30)
+    assert _parse_hhmm("20:00", 11, 0) == (20, 0)
+    assert _parse_hhmm("invalid", 11, 0) == (11, 0)
+    assert _parse_hhmm("25:99", 20, 0) == (20, 0)
+    print("✓ Chat UPSERT, WAL backup, and scheduler time parsing verified")
 
 async def main():
     await test_database_and_limits()
@@ -140,6 +189,7 @@ async def main():
     test_date_validation()
     await test_throttling_middleware()
     await test_sheets_queue()
+    await test_chat_upsert_backup_and_scheduler()
 
     if os.path.exists("test_bot_data.db"):
         os.remove("test_bot_data.db")

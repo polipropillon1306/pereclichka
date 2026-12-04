@@ -1,6 +1,9 @@
+import hashlib
 import html
 import logging
+import os
 import re
+import tempfile
 from datetime import datetime
 from typing import Callable, Dict, Any, Awaitable
 from aiogram import Router, F, BaseMiddleware
@@ -13,7 +16,7 @@ from bot.utils import (
     get_current_poll_date_str, format_poll_text, format_stats_text
 )
 from bot.filters import is_admin, is_superadmin
-from config import ALLOWED_CHAT_IDS, DB_PATH, SUPERADMIN_ID, MAX_VOTE_CHANGES
+from config import ALLOWED_CHAT_IDS, SUPERADMIN_ID, MAX_VOTE_CHANGES
 from db import (
     register_chat, update_chat_sheet, get_chat_sheet,
     save_vote, get_votes_for_date, save_poll_message_id,
@@ -21,7 +24,8 @@ from db import (
     get_user_vote, remove_vote, get_all_dates_for_chat,
     find_user_by_identifier, get_attendance_stats, get_all_known_users_for_chat,
     log_private_message, get_private_logs, get_unique_pm_users, clear_private_logs,
-    get_user_vote_record, is_reason_already_requested, mark_reason_requested
+    get_user_vote_record, is_reason_already_requested, mark_reason_requested,
+    create_db_backup
 )
 from services.sheets import async_sync_rollcall_to_sheet
 from services.sheets_queue import queue_sheet_sync
@@ -158,6 +162,7 @@ async def cmd_setup_sheet(message: Message):
         return
 
     sheet_url = args[1].strip()
+    await register_chat(message.chat.id)
     await update_chat_sheet(message.chat.id, sheet_url)
     
     status_msg = await message.answer("⏳ Google Таблица привязана. Синхронизирую историю перекличек...", parse_mode="HTML")
@@ -274,6 +279,9 @@ async def cmd_mark(message: Message):
         await message.answer("⛔ <b>У вас нет прав для этой команды.</b>", parse_mode="HTML")
         return
 
+    if message.chat.id not in ALLOWED_CHAT_IDS:
+        return
+
     now = get_msk_now()
     raw = re.sub(r"^/mark(@\w+)?\s*", "", message.text.strip(), flags=re.IGNORECASE)
 
@@ -323,7 +331,7 @@ async def cmd_mark(message: Message):
     # Ищем пользователя в базе
     user_info = await find_user_by_identifier(message.chat.id, user_identifier)
     if not user_info:
-        user_id = abs(hash(user_identifier)) % (10 ** 9)
+        user_id = int(hashlib.sha256(user_identifier.strip().lower().encode("utf-8")).hexdigest()[:8], 16) % (10 ** 9)
         username = user_identifier.lstrip("@") if user_identifier.startswith("@") else ""
         full_name = user_identifier.lstrip("@")
     else:
@@ -332,7 +340,7 @@ async def cmd_mark(message: Message):
         full_name = user_info["full_name"]
 
     if status == "del":
-        await remove_vote(message.chat.id, target_date, user_id)
+        await remove_vote(message.chat.id, target_date, user_id, increment_change=False)
         action_text = "отметка удалена"
     elif status == "+_checkout":
         if not time_arg:
@@ -434,6 +442,9 @@ async def cmd_stats(message: Message):
         await message.answer("⛔ <b>У вас нет прав для просмотра статистики.</b>", parse_mode="HTML")
         return
 
+    if message.chat.id not in ALLOWED_CHAT_IDS:
+        return
+
     now = get_msk_now()
     args = message.text.split(maxsplit=1)
     
@@ -485,8 +496,13 @@ async def cmd_backup(message: Message):
     if not message.from_user or not is_admin(message.from_user.id):
         return
 
+    tmp_file = tempfile.NamedTemporaryFile(suffix=".db", delete=False)
+    tmp_path = tmp_file.name
+    tmp_file.close()
+
     try:
-        db_file = FSInputFile(DB_PATH, filename="bot_data.db")
+        await create_db_backup(tmp_path)
+        db_file = FSInputFile(tmp_path, filename="bot_data.db")
         await message.bot.send_document(
             chat_id=message.from_user.id,
             document=db_file,
@@ -498,6 +514,26 @@ async def cmd_backup(message: Message):
     except Exception as e:
         logger.error(f"Ошибка создания бэкапа: {e}")
         await message.answer("⚠️ Не удалось отправить резервную копию базы данных.", parse_mode="HTML")
+    finally:
+        if os.path.exists(tmp_path):
+            os.remove(tmp_path)
+
+
+async def _send_chunked_html(message: Message, lines: list[str], max_len: int = 4000):
+    """Отправляет длинный HTML-список частями без превышения лимита Telegram."""
+    chunk = ""
+    for line in lines:
+        if len(line) > max_len:
+            line = line[:max_len - 3] + "..."
+        candidate = f"{chunk}\n{line}" if chunk else line
+        if len(candidate) > max_len:
+            await message.answer(chunk, parse_mode="HTML")
+            chunk = line
+        else:
+            chunk = candidate
+    if chunk:
+        await message.answer(chunk, parse_mode="HTML")
+
 
 @router.message(Command("audit", "pm_logs"))
 async def cmd_audit(message: Message):
@@ -530,7 +566,7 @@ async def cmd_audit(message: Message):
                 f"   • Посл. активность: <code>{last_seen}</code>"
             )
         lines.append("\n<i>Для детального списка сообщений используйте <code>/audit</code>.</i>")
-        await message.answer("\n".join(lines), parse_mode="HTML")
+        await _send_chunked_html(message, lines)
         return
 
     # По умолчанию — список последних сообщений
@@ -553,7 +589,7 @@ async def cmd_audit(message: Message):
             f"  💬 <code>{escaped_text}</code>"
         )
     lines.append("\n<i>Команды управления:</i>\n• <code>/audit users</code> — список уникальных пользователей\n• <code>/audit 50</code> — показать 50 записей\n• <code>/audit clear</code> — очистить журнал")
-    await message.answer("\n".join(lines), parse_mode="HTML")
+    await _send_chunked_html(message, lines)
 
 
 @router.callback_query(F.data.startswith("vote_"))
@@ -720,33 +756,6 @@ async def handle_messages(message: Message):
         )
         return
 
-    # 1. Отслеживание прихода (с 06:00 до 20:00 по МСК) на СЕГОДНЯ с сохранением времени прибытия
-    if 6 <= now.hour < 20:
-        today_date = get_today_date_str(now)
-        checkin_time = now.strftime("%H:%M")
-        was_checked_in = await set_checked_in(chat_id, today_date, user.id, checkin_time)
-        # Если статус прихода изменился — обновляем закрепленное сообщение и Google Таблицу
-        if was_checked_in:
-            votes = await get_votes_for_date(chat_id, today_date)
-            poll_msg_id = await get_poll_message_id(chat_id, today_date)
-            if poll_msg_id:
-                try:
-                    new_text = format_poll_text(today_date, votes)
-                    await message.bot.edit_message_text(
-                        chat_id=chat_id,
-                        message_id=poll_msg_id,
-                        text=new_text,
-                        reply_markup=get_rollcall_keyboard(),
-                        parse_mode="HTML"
-                    )
-                except Exception as e:
-                    logger.warning(f"Не удалось обновить опрос при фиксации прихода: {e}")
-
-            sheet_url = await get_chat_sheet(chat_id)
-            if sheet_url:
-                await queue_sheet_sync(sheet_url, today_date, chat_id, message.bot, delay=2.0)
-
-    # 2. Фиксация времени ухода со смены (текстом или в подписи к фото)
     clean_text = text.lower().replace("ё", "е").strip("!.,? \n\r")
     checkout_keywords = [
         "ушел", "ушла", "ухожу", "уехали", "ушли",
@@ -760,6 +769,13 @@ async def handle_messages(message: Message):
             is_checkout = True
             break
 
+    parsed_vote = None
+    if clean_text in ["+", "+1", "буду", "плюс", "приду", "я буду", "я приду"]:
+        parsed_vote = "+"
+    elif clean_text in ["-", "-1", "не буду", "минус", "не приду", "не смогу", "я не буду"]:
+        parsed_vote = "-"
+
+    # 1. Фиксация времени ухода со смены (текстом или в подписи к фото)
     if is_checkout:
         today_date = get_today_date_str(now)
         # Проверяем, указано ли конкретное время в сообщении (например: "ушел в 18:00" или "ушел 18:00")
@@ -799,13 +815,33 @@ async def handle_messages(message: Message):
             await queue_sheet_sync(sheet_url, today_date, chat_id, message.bot, delay=2.0)
         return
 
-    # 3. Быстрый ответ + / - / буду / не буду на опрос (текстом или в подписи к фото)
-    parsed_vote = None
-    if clean_text in ["+", "+1", "буду", "плюс", "приду", "я буду", "я приду"]:
-        parsed_vote = "+"
-    elif clean_text in ["-", "-1", "не буду", "минус", "не приду", "не смогу", "я не буду"]:
-        parsed_vote = "-"
+    # 2. Отслеживание прихода (с 06:00 до 20:00 по МСК) на СЕГОДНЯ (только если сообщение не является явным голосом +/-)
+    if parsed_vote is None and 6 <= now.hour < 20:
+        today_date = get_today_date_str(now)
+        checkin_time = now.strftime("%H:%M")
+        was_checked_in = await set_checked_in(chat_id, today_date, user.id, checkin_time)
+        # Если статус прихода изменился — обновляем закрепленное сообщение и Google Таблицу
+        if was_checked_in:
+            votes = await get_votes_for_date(chat_id, today_date)
+            poll_msg_id = await get_poll_message_id(chat_id, today_date)
+            if poll_msg_id:
+                try:
+                    new_text = format_poll_text(today_date, votes)
+                    await message.bot.edit_message_text(
+                        chat_id=chat_id,
+                        message_id=poll_msg_id,
+                        text=new_text,
+                        reply_markup=get_rollcall_keyboard(),
+                        parse_mode="HTML"
+                    )
+                except Exception as e:
+                    logger.warning(f"Не удалось обновить опрос при фиксации прихода: {e}")
 
+            sheet_url = await get_chat_sheet(chat_id)
+            if sheet_url:
+                await queue_sheet_sync(sheet_url, today_date, chat_id, message.bot, delay=2.0)
+
+    # 3. Быстрый ответ + / - / буду / не буду на опрос (текстом или в подписи к фото)
     if parsed_vote:
         target_date = None
         if message.reply_to_message:
@@ -850,6 +886,7 @@ async def handle_messages(message: Message):
 
         if is_same_button:
             if is_morning_today and parsed_vote == '+':
+                await set_checked_in(chat_id, target_date, user.id, now.strftime("%H:%M"))
                 new_status = '+'
             else:
                 await remove_vote(chat_id, target_date, user.id, increment_change=True)

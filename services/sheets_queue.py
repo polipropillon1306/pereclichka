@@ -66,6 +66,6 @@ async def flush_all_sheet_syncs():
     """Немедленно завершает все ожидающие задачи синхронизации (например, при остановке бота)"""
     async with _tasks_lock:
         tasks = list(_pending_tasks.values())
-        if tasks:
-            await asyncio.gather(*tasks, return_exceptions=True)
         _pending_tasks.clear()
+    if tasks:
+        await asyncio.gather(*tasks, return_exceptions=True)

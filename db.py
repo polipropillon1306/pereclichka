@@ -1,6 +1,8 @@
+import asyncio
 import aiosqlite
 import logging
-from config import DB_PATH, ALLOWED_CHAT_IDS
+import sqlite3
+from config import DB_PATH, ALLOWED_CHAT_IDS, GOOGLE_SHEET_URL
 
 logger = logging.getLogger(__name__)
 
@@ -76,6 +78,18 @@ async def init_db():
                 created_at TEXT
             )
         """)
+
+        for cid in ALLOWED_CHAT_IDS:
+            await db.execute(
+                "INSERT OR IGNORE INTO chats (chat_id, sheet_url) VALUES (?, ?)",
+                (cid, GOOGLE_SHEET_URL or None)
+            )
+            if GOOGLE_SHEET_URL:
+                await db.execute(
+                    "UPDATE chats SET sheet_url = ? WHERE chat_id = ? AND (sheet_url IS NULL OR sheet_url = '')",
+                    (GOOGLE_SHEET_URL, cid)
+                )
+
         await db.commit()
 
 async def register_chat(chat_id: int):
@@ -88,8 +102,27 @@ async def register_chat(chat_id: int):
 
 async def update_chat_sheet(chat_id: int, sheet_url: str):
     async with aiosqlite.connect(DB_PATH) as db:
-        await db.execute("UPDATE chats SET sheet_url = ? WHERE chat_id = ?", (sheet_url, chat_id))
+        await db.execute("""
+            INSERT INTO chats (chat_id, sheet_url)
+            VALUES (?, ?)
+            ON CONFLICT(chat_id) DO UPDATE SET sheet_url = excluded.sheet_url
+        """, (chat_id, sheet_url))
         await db.commit()
+
+
+def _create_db_backup_sync(dest_path: str):
+    src = sqlite3.connect(DB_PATH)
+    dst = sqlite3.connect(dest_path)
+    try:
+        src.backup(dst)
+    finally:
+        dst.close()
+        src.close()
+
+
+async def create_db_backup(dest_path: str):
+    """Создает консистентную резервную копию SQLite БД (с учетом WAL)."""
+    await asyncio.to_thread(_create_db_backup_sync, dest_path)
 
 async def get_chat_sheet(chat_id: int) -> str:
     async with aiosqlite.connect(DB_PATH) as db:

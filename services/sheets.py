@@ -235,8 +235,7 @@ def sync_rollcall_to_sheet(sheet_url: str, target_date: str, votes: List[Tuple],
                 if active_votes_map[found_key][2]:
                     entry["username"] = f"@{active_votes_map[found_key][2]}"
             else:
-                if target_date not in entry["dates"]:
-                    entry["dates"][target_date] = "Не отметился"
+                entry["dates"][target_date] = "Не отметился"
 
         # 6. Добавляем новых участников, которых еще не было в таблице
         for key, (cell_value, full_name, username) in active_votes_map.items():

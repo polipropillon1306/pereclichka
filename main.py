@@ -41,6 +41,7 @@ async def main():
     try:
         await dp.start_polling(bot)
     finally:
+        scheduler.shutdown(wait=False)
         await flush_all_sheet_syncs()
         await bot.session.close()
 
